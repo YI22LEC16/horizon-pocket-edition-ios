@@ -1,0 +1,115 @@
+name: lec-ios
+# LEC fork (unofficial): Horizon PE + five LEC server mods compiled in
+# (lec-mods/, tools/ios_native_sdk.py add-local), bundle
+# dev.horizon.pocketedition.lec, "Horizon PE LEC服", unsigned IPA for
+# sideloading. Offline play; do not use the official Microsoft sign-in.
+on:
+  workflow_dispatch:
+  push:
+    branches: [lec-fork]
+permissions:
+  contents: read
+concurrency:
+  group: lec-ios-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  HORIZON_TELEMETRY_URL: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+  HORIZON_IOS_REPO: ${{ github.repository }}
+  HORIZON_IOS_BRANCH: ${{ github.ref_name }}
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      IOS_TARGET: aarch64-apple-ios
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # This branch only carries the workflow and lec.patch; apply the LEC
+      # changes (five mods in lec-mods/, bundle .lec) on top of main.
+      - name: Apply the LEC patch
+        run: |
+          git apply lec.patch
+          git status --short | head -20
+          ls lec-mods/
+      - name: Check the Apple toolchain
+        run: bash tools/ci/ios-toolchain.sh
+      - name: Install Rust and its iOS standard library
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component clippy --target "$IOS_TARGET"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ios-${{ env.IOS_TARGET }}
+          cache-on-failure: true
+          save-if: false
+      - name: Compile the LEC mods into the program
+        run: |
+          set -euo pipefail
+          python3 tools/ios_native_sdk.py add-local "$RUNNER_TEMP/catalog" \
+            lec-mods/lecteleport lec-mods/lecadmin lec-mods/galaxy_physics \
+            lec-mods/autologin lec-mods/appleskin_hzn \
+            | tee "$RUNNER_TEMP/catalog-mods.json"
+      - name: Build the game
+        env:
+          HORIZON_IOS_PUBLIC: "1"
+        run: |
+          export HORIZON_IOS_BUILD_COMMIT="$GITHUB_SHA"
+          cargo build --release --keep-going --target "$IOS_TARGET" -p horizon-ios-game
+      - uses: actions/setup-java@v4
+        if: ${{ !cancelled() }}
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/cache@v4
+        if: ${{ !cancelled() }}
+        with:
+          path: .local/ios-cache/minecraft
+          key: ios-minecraft-${{ hashFiles('research-lock.json') }}
+      - name: Prepare the game files
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          hdiutil create -size 16g -fs 'Case-sensitive APFS' -volname StarlingPrep -type SPARSE \
+            "$RUNNER_TEMP/prep.sparseimage" > /dev/null
+          hdiutil attach "$RUNNER_TEMP/prep.sparseimage" > /dev/null
+          python3 tools/ios_prepare.py --java-home "$JAVA_HOME" \
+            --minecraft .local/ios-cache/minecraft --work /Volumes/StarlingPrep/work
+      - name: Bundle it
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+          ( cd packaging/ios && xcodegen generate )
+          HORIZON_GAME_PREBUILT=1 xcodebuild -project packaging/ios/HorizonPE.xcodeproj \
+            -target HorizonPE -configuration Release -sdk iphoneos -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= CODE_SIGNING_REQUIRED=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CONFIGURATION_BUILD_DIR="$PWD/build-ios" \
+            build > xcode-build.log 2>&1 || { tail -80 xcode-build.log; exit 1; }
+          app=build-ios/HorizonPE.app
+          id=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+          echo "::notice::bundle $id"
+          test "$id" = "dev.horizon.pocketedition.lec"
+          cp -R "$RUNNER_TEMP/catalog/horizon-native-mods" "$app/horizon-native-mods"
+          cp "$RUNNER_TEMP/catalog-mods.json" "$app/catalog-mods.json"
+          rm -rf game && mkdir -p game/Payload
+          cp -a "$app" game/Payload/
+          ( cd game && zip -qry ../HorizonPE-LEC-iOS-unsigned.ipa Payload )
+          ls -l HorizonPE-LEC-iOS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: horizon-pe-lec-ios-ipa
+          path: HorizonPE-LEC-iOS-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
